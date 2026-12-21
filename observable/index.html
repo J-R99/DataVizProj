@@ -1,0 +1,258 @@
+<!doctype html>
+<notebook theme="air">
+  <title>Untitled</title>
+  <script id="10" type="text/x-tsx" pinned="">
+    import {Scrubber} from "observable:@mbostock/scrubber";
+
+    const raw = await FileAttachment("merged_portfolios.csv").csv({typed: true});
+    const data = raw.map(d => ({
+      dateStr: d.Date instanceof Date ? d3.timeFormat("%Y-%m-%d")(d.Date) : String(d.Date),
+      date: d.Date instanceof Date ? d.Date : new Date(d.Date + "T00:00:00"),
+      spx: +d.SPX,
+      vix: +d.VIX,
+      drawdown: +d.Drawdown_Pct,
+      dca: +d.DCA_Value,
+      panic: +d.Panic_Value,
+      cash: +d.Panic_Cash,
+      gap: +d.Wealth_Gap,
+      deployed: +d.Deployed_Flag === 1
+    }));
+  </script>
+  <script id="5" type="text/x-tsx" pinned="">
+    const windowYears = view(Inputs.select(
+      new Map([
+        ["2-Year Rolling Window (Crash Focus)", 2],
+        ["1-Year Zoom (Max Drama)", 1],
+        ["3-Year Rolling Window", 3],
+        ["5-Year Rolling Window", 5],
+        ["Full 17-Year Timeline (2004–2020)", 20]
+      ]),
+      {label: "Viewport Scale", value: 2}
+    ));
+  </script>
+  <script id="7" type="text/x-tsx" pinned="">
+    const frameIdx = view(Scrubber(d3.range(1, data.length), {
+      format: i => data[i].dateStr,
+      delay: 140,
+      loop: false,
+      autoplay: false
+    }));
+  </script>
+  <script id="8" type="text/x-tsx" pinned="">
+    const chart = (() => {
+      const width = 920;
+      const topH = 220, botH = 270, gapH = 42;
+      const margin = {top: 28, right: 64, bottom: 38, left: 74};
+      const innerW = width - margin.left - margin.right;
+      const totalH = margin.top + topH + gapH + botH + margin.bottom;
+
+      const svg = d3.create("svg")
+        .attr("viewBox", [0, 0, width, totalH])
+        .style("background", "#ffffff")
+        .style("font-family", "system-ui, -apple-system, sans-serif")
+        .style("border", "1px solid #e2e8f0")
+        .style("border-radius", "8px");
+
+      const defs = svg.append("defs");
+      defs.append("clipPath").attr("id", "plot-clip-top")
+        .append("rect").attr("width", innerW).attr("height", topH);
+      defs.append("clipPath").attr("id", "plot-clip-bot")
+        .append("rect").attr("width", innerW).attr("height", botH);
+
+      const clipDcaPath = defs.append("clipPath").attr("id", "clip-dca-leads").append("path");
+      const clipPanicPath = defs.append("clipPath").attr("id", "clip-panic-leads").append("path");
+
+      const topG = svg.append("g").attr("transform", `translate(${margin.left},${margin.top})`);
+      const botG = svg.append("g").attr("transform", `translate(${margin.left},${margin.top + topH + gapH})`);
+
+      topG.append("text").attr("y", -10).attr("font-size", 12).attr("font-weight", 700).attr("fill", "#0f172a")
+        .text("Top: S&P 500 Index & VIX Fear Gauge (Red bands: VIX >= 30)");
+      botG.append("text").attr("y", -10).attr("font-size", 12).attr("font-weight", 700).attr("fill", "#0f172a")
+        .text("Bottom: Portfolio Wealth Gap — Blind DCA (Blue) vs. Panic Buyer (Amber)");
+
+      const fullXDomain = d3.extent(data, d => d.date);
+      const fullSpxDomain = [d3.min(data, d => d.spx) * 0.94, d3.max(data, d => d.spx) * 1.05];
+      const fullPortDomain = [
+        d3.min(data, d => Math.min(d.dca, d.panic)) * 0.94,
+        d3.max(data, d => Math.max(d.dca, d.panic)) * 1.05
+      ];
+
+      const x = d3.scaleTime().range([0, innerW]);
+      const ySpx = d3.scaleLinear().range([topH, 0]);
+      const yVix = d3.scaleLinear().domain([0, 90]).range([topH, 0]);
+      const yPort = d3.scaleLinear().range([botH, 0]);
+
+      const xAxisTop = topG.append("g").attr("transform", `translate(0,${topH})`);
+      const yAxisSpx = topG.append("g");
+      const yAxisVix = topG.append("g").attr("transform", `translate(${innerW},0)`);
+      const xAxisBot = botG.append("g").attr("transform", `translate(0,${botH})`);
+      const yAxisPort = botG.append("g");
+
+      const topPlot = topG.append("g").attr("clip-path", "url(#plot-clip-top)");
+      const botPlot = botG.append("g").attr("clip-path", "url(#plot-clip-bot)");
+
+      const panicBandLayer = topPlot.append("g");
+      const vixPath = topPlot.append("path").attr("fill", "none").attr("stroke", "#ef4444").attr("stroke-width", 1.2).attr("opacity", 0.55);
+      const spxPath = topPlot.append("path").attr("fill", "none").attr("stroke", "#0f172a").attr("stroke-width", 2);
+
+      const areaDcaLeads = botPlot.append("path").attr("fill", "#2563eb").attr("opacity", 0.22).attr("clip-path", "url(#clip-dca-leads)");
+      const areaPanicLeads = botPlot.append("path").attr("fill", "#d97706").attr("opacity", 0.25).attr("clip-path", "url(#clip-panic-leads)");
+      const dcaPath = botPlot.append("path").attr("fill", "none").attr("stroke", "#2563eb").attr("stroke-width", 2.2);
+      const panicPath = botPlot.append("path").attr("fill", "none").attr("stroke", "#d97706").attr("stroke-width", 2.2);
+      const buyMarkerLayer = botPlot.append("g");
+
+      const hud = svg.append("text")
+        .attr("x", width - margin.right).attr("y", 18)
+        .attr("text-anchor", "end").attr("font-size", 12).attr("font-weight", 600).attr("fill", "#334155");
+
+      const hoverLineTop = topG.append("line").attr("y1", 0).attr("y2", topH).attr("stroke", "#64748b").attr("stroke-dasharray", "3,3").style("display", "none");
+      const hoverLineBot = botG.append("line").attr("y1", 0).attr("y2", botH).attr("stroke", "#64748b").attr("stroke-dasharray", "3,3").style("display", "none");
+      const tooltip = botG.append("g").style("display", "none").style("pointer-events", "none");
+      tooltip.append("rect").attr("rx", 6).attr("fill", "#0f172a").attr("opacity", 0.92).attr("width", 215).attr("height", 76);
+      const ttText = tooltip.append("text").attr("fill", "#ffffff").attr("font-size", 11).attr("x", 10).attr("y", 18);
+
+      let currentSlice = [];
+      const bisect = d3.bisector(d => d.date).center;
+
+      function onMove(event) {
+        if (!currentSlice.length) return;
+        const [mx] = d3.pointer(event);
+        const d = currentSlice[bisect(currentSlice, x.invert(mx))];
+        if (!d) return;
+        const px = x(d.date);
+        hoverLineTop.attr("x1", px).attr("x2", px).style("display", null);
+        hoverLineBot.attr("x1", px).attr("x2", px).style("display", null);
+        tooltip.style("display", null)
+          .attr("transform", `translate(${px > innerW - 225 ? px - 225 : px + 10}, 10)`);
+        ttText.selectAll("tspan").remove();
+        [
+          `${d.dateStr}  |  VIX: ${d.vix.toFixed(1)}`,
+          `S&P 500: ${d3.format(",.0f")(d.spx)} (${d.drawdown.toFixed(1)}%)`,
+          `Blind DCA: ${d3.format("$,.0f")(d.dca)}`,
+          `Panic Buyer: ${d3.format("$,.0f")(d.panic)}`
+        ].forEach((line, i) => {
+          ttText.append("tspan").attr("x", 10).attr("dy", i === 0 ? 0 : 16).text(line);
+        });
+      }
+
+      function onLeave() {
+        hoverLineTop.style("display", "none");
+        hoverLineBot.style("display", "none");
+        tooltip.style("display", "none");
+      }
+
+      botG.append("rect").attr("width", innerW).attr("height", botH).attr("fill", "transparent")
+        .on("mousemove", onMove).on("mouseleave", onLeave);
+      topG.append("rect").attr("width", innerW).attr("height", topH).attr("fill", "transparent")
+        .on("mousemove", onMove).on("mouseleave", onLeave);
+
+      const spxLine = d3.line().curve(d3.curveLinear).x(d => x(d.date)).y(d => ySpx(d.spx));
+      const vixLine = d3.line().curve(d3.curveLinear).x(d => x(d.date)).y(d => yVix(d.vix));
+      const dcaLine = d3.line().curve(d3.curveLinear).x(d => x(d.date)).y(d => yPort(d.dca));
+      const panicLine = d3.line().curve(d3.curveLinear).x(d => x(d.date)).y(d => yPort(d.panic));
+
+      const areaAboveDca = d3.area().curve(d3.curveLinear).x(d => x(d.date)).y0(0).y1(d => yPort(d.dca));
+      const areaBelowDca = d3.area().curve(d3.curveLinear).x(d => x(d.date)).y0(botH).y1(d => yPort(d.dca));
+      const areaBetween = d3.area().curve(d3.curveLinear).x(d => x(d.date)).y0(d => yPort(d.dca)).y1(d => yPort(d.panic));
+
+      let smSpxMin = null, smSpxMax = null, smPortMin = null, smPortMax = null;
+      let lastWinYears = null;
+      const damp = (prev, target) => prev === null ? target : prev + (target - prev) * 0.08;
+
+      function update(idx, winYears) {
+        const isFull = winYears >= 20;
+        const winFrames = isFull ? data.length : winYears * 26;
+        const start = Math.max(0, idx - winFrames);
+        currentSlice = data.slice(start, idx + 1);
+        const last = currentSlice[currentSlice.length - 1];
+
+        if (winYears !== lastWinYears) {
+          smSpxMin = smSpxMax = smPortMin = smPortMax = null;
+          lastWinYears = winYears;
+        }
+
+        if (isFull) {
+          x.domain(fullXDomain);
+          ySpx.domain(fullSpxDomain);
+          yPort.domain(fullPortDomain);
+        } else {
+          x.domain(d3.extent(currentSlice, d => d.date));
+          smSpxMin = damp(smSpxMin, d3.min(currentSlice, d => d.spx) * 0.94);
+          smSpxMax = damp(smSpxMax, d3.max(currentSlice, d => d.spx) * 1.05);
+          ySpx.domain([smSpxMin, smSpxMax]);
+
+          const pMin = d3.min(currentSlice, d => Math.min(d.dca, d.panic)) * 0.94;
+          const pMax = d3.max(currentSlice, d => Math.max(d.dca, d.panic)) * 1.05;
+          smPortMin = damp(smPortMin, pMin);
+          smPortMax = damp(smPortMax, pMax);
+          yPort.domain([smPortMin, smPortMax]);
+        }
+
+        xAxisTop.call(d3.axisBottom(x).ticks(6));
+        yAxisSpx.call(d3.axisLeft(ySpx).ticks(5));
+        yAxisVix.call(d3.axisRight(yVix).ticks(4));
+        xAxisBot.call(d3.axisBottom(x).ticks(6));
+        yAxisPort.call(d3.axisLeft(yPort).ticks(5).tickFormat(d3.format("$,.0f")));
+
+        spxPath.datum(currentSlice).attr("d", spxLine);
+        vixPath.datum(currentSlice).attr("d", vixLine);
+        dcaPath.datum(currentSlice).attr("d", dcaLine);
+        panicPath.datum(currentSlice).attr("d", panicLine);
+
+        clipDcaPath.datum(currentSlice).attr("d", areaBelowDca);
+        clipPanicPath.datum(currentSlice).attr("d", areaAboveDca);
+        areaDcaLeads.datum(currentSlice).attr("d", areaBetween);
+        areaPanicLeads.datum(currentSlice).attr("d", areaBetween);
+
+        const t = svg.transition().duration(180).ease(d3.easeLinear);
+
+        const panicEvents = currentSlice.filter(d => d.vix >= 30);
+        panicBandLayer.selectAll("rect.panic-band")
+          .data(panicEvents, d => d.dateStr)
+          .join(
+            enter => enter.append("rect")
+              .attr("class", "panic-band")
+              .attr("x", d => x(d.date) - 3)
+              .attr("y", 0)
+              .attr("width", 6)
+              .attr("height", topH)
+              .attr("fill", "#dc2626")
+              .attr("opacity", 0)
+              .call(e => e.transition(t).attr("opacity", 0.16)),
+            update => update.attr("x", d => x(d.date) - 3),
+            exit => exit.call(ex => ex.transition(t).attr("opacity", 0).remove())
+          );
+
+        const buyEvents = currentSlice.filter(d => d.deployed && d.vix >= 35);
+        buyMarkerLayer.selectAll("circle.buy-dot")
+          .data(buyEvents, d => d.dateStr)
+          .join(
+            enter => enter.append("circle")
+              .attr("class", "buy-dot")
+              .attr("cx", d => x(d.date))
+              .attr("cy", d => yPort(d.panic))
+              .attr("r", 0)
+              .attr("fill", "#d97706")
+              .attr("stroke", "#ffffff")
+              .attr("stroke-width", 1.2)
+              .call(e => e.transition(t).attr("r", 4.5)),
+            update => update
+              .attr("cx", d => x(d.date))
+              .attr("cy", d => yPort(d.panic)),
+            exit => exit.call(ex => ex.transition(t).attr("r", 0).remove())
+          );
+
+        const leader = last.gap >= 0 ? `DCA +${d3.format("$,.0f")(last.gap)}` : `Panic +${d3.format("$,.0f")(-last.gap)}`;
+        hud.text(`${last.dateStr}  •  VIX ${last.vix.toFixed(1)}  •  ${leader}`);
+      }
+
+      update(1, 2);
+      return Object.assign(svg.node(), {update});
+    })();
+
+    display(chart);
+  </script>
+  <script id="9" type="text/x-tsx" pinned="">
+    chart.update(frameIdx, windowYears);
+  </script>
+</notebook>
